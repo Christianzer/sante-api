@@ -1,0 +1,160 @@
+<?php
+
+namespace App\State\Common;
+
+use ApiPlatform\Metadata\Operation;
+use ApiPlatform\State\ProcessorInterface;
+use App\DTO\Auth\LoginDTO;
+use App\Entity\User;
+use App\Service\ApiResponseService;
+use Symfony\Contracts\Translation\TranslatorInterface;
+use Doctrine\ORM\EntityManagerInterface;
+use Symfony\Component\HttpFoundation\JsonResponse;
+use Symfony\Component\HttpKernel\Exception\BadRequestHttpException;
+use Symfony\Component\HttpKernel\Exception\UnauthorizedHttpException;
+use Symfony\Component\PasswordHasher\Hasher\UserPasswordHasherInterface;
+use Lexik\Bundle\JWTAuthenticationBundle\Services\JWTTokenManagerInterface;
+
+class LoginProcessor implements ProcessorInterface
+{
+    public function __construct(
+        private EntityManagerInterface $entityManager,
+        private UserPasswordHasherInterface $passwordHasher,
+        private JWTTokenManagerInterface $jwtManager,
+        private ApiResponseService $apiResponseService,
+        private TranslatorInterface $translator
+    ) {}
+
+    public function process(mixed $data, Operation $operation, array $uriVariables = [], array $context = []): JsonResponse
+    {
+        if (!$data instanceof LoginDTO) {
+            throw new BadRequestHttpException(
+                $this->translator->trans('validation.field_invalid', [], 'messages', 'fr')
+            );
+        }
+
+        error_log('LoginProcessor: Attempting login for email: ' . $data->email);
+
+        // Rechercher l'utilisateur par email
+        $user = $this->entityManager->getRepository(User::class)
+            ->findOneBy(['email' => $data->email]);
+
+        if (!$user) {
+            throw new UnauthorizedHttpException(
+                'Bearer',
+                'Identifiants incorrects'
+            );
+        }
+
+        // Vérifier le mot de passe
+        if (!$this->passwordHasher->isPasswordValid($user, $data->password)) {
+            // Log de la tentative de connexion échouée
+            $this->logFailedLoginAttempt($user);
+            
+            throw new UnauthorizedHttpException(
+                'Bearer',
+                'Identifiants incorrects'
+            );
+        }
+
+        // Vérifier que le compte est actif
+        if (!$user->getIsActive()) {
+            throw new UnauthorizedHttpException(
+                'Bearer',
+                'Votre compte est désactivé. Veuillez contacter l\'administration.'
+            );
+        }
+
+        // Vérifier que le compte est vérifié (pour les professionnels de santé)
+        if ($user->getUserType() === 'provider' && !$user->getIsVerified()) {
+            throw new UnauthorizedHttpException(
+                'Bearer',
+                'Votre compte est en attente de vérification. Vous recevrez un email de confirmation une fois votre profil validé.'
+            );
+        }
+
+        // Test très simple sans JWT
+        return new JsonResponse([
+            'success' => true,
+            'message' => 'Login successful',
+            'user_id' => $user->getId(),
+            'email' => $user->getEmail()
+        ]);
+    }
+
+    private function updateLoginInfo(User $user, LoginDTO $data): void
+    {
+        $user->setLastLoginAt(new \DateTime());
+        
+        // Mettre à jour la langue préférée si fournie
+        if ($data->preferredLanguage !== 'fr') {
+            $user->setPreferredLanguage($data->preferredLanguage);
+        }
+
+        // Incrémenter le compteur de connexions
+        $currentCount = $user->getLoginCount() ?? 0;
+        $user->setLoginCount($currentCount + 1);
+
+        $this->entityManager->flush();
+    }
+
+    private function logFailedLoginAttempt(User $user): void
+    {
+        // Ici vous pourriez logger les tentatives échouées
+        // pour détecter des attaques par force brute
+        error_log(sprintf(
+            'Failed login attempt for user %s',
+            $user->getEmail()
+        ));
+    }
+
+    private function hasActiveSubscription(User $user): bool
+    {
+        if ($user->getUserType() !== 'provider') {
+            return false;
+        }
+
+        $subscription = $this->entityManager->getRepository('App\Entity\Subscription')
+            ->findOneBy([
+                'user' => $user,
+                'status' => ['trialing', 'active']
+            ]);
+
+        return $subscription !== null;
+    }
+
+    private function getUserPermissions(User $user): array
+    {
+        $permissions = [];
+
+        // Permissions de base selon le rôle
+        if (in_array('ROLE_ADMIN', $user->getRoles())) {
+            $permissions = [
+                'can_manage_users',
+                'can_manage_plans',
+                'can_view_analytics',
+                'can_manage_system'
+            ];
+        } elseif (in_array('ROLE_PROVIDER', $user->getRoles())) {
+            $permissions = [
+                'can_view_patients',
+                'can_manage_appointments',
+                'can_access_premium_features'
+            ];
+            
+            // Permissions supplémentaires si abonnement actif
+            if ($this->hasActiveSubscription($user)) {
+                $permissions[] = 'can_use_advanced_tools';
+                $permissions[] = 'can_export_data';
+            }
+        } elseif (in_array('ROLE_PATIENT', $user->getRoles())) {
+            $permissions = [
+                'can_book_appointments',
+                'can_view_providers',
+                'can_manage_profile'
+            ];
+        }
+
+        return $permissions;
+    }
+}
